@@ -84,7 +84,8 @@ const MARKESTEIJN: (&[Stage], Output) = (
 
 fn cardinal_eps(grad: f32) -> f32 {
     let u = ((grad - CARDINAL_FLAT) / (CARDINAL_EDGE - CARDINAL_FLAT)).clamp(0.0, 1.0);
-    EPS * (1.0 - u * u * (3.0 - 2.0 * u))
+    let smooth = u * u * (3.0 - 2.0 * u);
+    CARDINAL_FLAT - (CARDINAL_FLAT - EPS) * smooth
 }
 
 fn sq(v: f32) -> f32 {
