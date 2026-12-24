@@ -861,3 +861,35 @@ impl Mosaic<'_> {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflected_coordinates_stay_inside_domain_and_preserve_cfa_phase() {
+        let (lo, len, period) = (10, 6, 2);
+        for coordinate in -32..48 {
+            let mapped = fold(coordinate, lo, len, period);
+            assert!((lo..lo + len).contains(&mapped));
+            assert_eq!(coordinate.rem_euclid(period as isize), (mapped as isize).rem_euclid(period as isize));
+        }
+    }
+
+    #[test]
+    fn reflected_coordinates_handle_domain_edges() {
+        assert_eq!(fold(10, 10, 6, 2), 10);
+        assert_eq!(fold(15, 10, 6, 2), 15);
+        assert!((10..16).contains(&fold(9, 10, 6, 2)));
+        assert!((10..16).contains(&fold(16, 10, 6, 2)));
+    }
+
+    #[test]
+    fn cardinal_epsilon_is_finite_and_bounded() {
+        for gradient in [-1.0, 0.0, 0.01, 0.1, 1.0, 100.0] {
+            let epsilon = cardinal_eps(gradient);
+            assert!(epsilon.is_finite());
+            assert!((EPS..=CARDINAL_FLAT).contains(&epsilon));
+        }
+    }
+}
