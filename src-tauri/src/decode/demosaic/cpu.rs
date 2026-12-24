@@ -892,4 +892,20 @@ mod tests {
             assert!((EPS..=CARDINAL_FLAT).contains(&epsilon));
         }
     }
+    #[test]
+    fn reflected_coordinates_preserve_bayer_and_xtrans_phase_near_both_edges() {
+        for period in [2isize, 6isize] {
+            let (lo, len) = (12usize, 60usize);
+            for coordinate in (lo as isize - 40)..(lo as isize + len as isize + 40) {
+                let mapped = fold(coordinate, lo, len, period);
+                assert!((lo..lo + len).contains(&mapped));
+                assert_eq!(
+                    coordinate.rem_euclid(period),
+                    (mapped as isize).rem_euclid(period),
+                    "period={period}, coordinate={coordinate}, mapped={mapped}"
+                );
+            }
+        }
+    }
+
 }
