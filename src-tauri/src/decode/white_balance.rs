@@ -222,13 +222,17 @@ fn camera_to_xyz(xyz_to_camera: &[f32]) -> Option<Vec<DVec3>> {
 }
 
 fn neutral_xyz(camera_to_xyz: &[DVec3], neutral: &[f32]) -> Option<DVec3> {
-    (neutral.len() >= camera_to_xyz.len()).then(|| {
+    let neutral = neutral.get(..camera_to_xyz.len())?;
+    if neutral.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+        return None;
+    }
+    Some(
         camera_to_xyz
             .iter()
             .zip(neutral)
             .map(|(column, &n)| *column * n as f64)
-            .sum()
-    })
+            .sum(),
+    )
 }
 
 pub fn camera_to_working(xyz_to_camera: &[f32], neutral: &[f32]) -> Option<Vec<[f32; 3]>> {
