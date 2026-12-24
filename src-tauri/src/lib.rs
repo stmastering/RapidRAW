@@ -155,7 +155,7 @@ fn run_raw_smoke(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 min = min.min(channel);
                 max = max.max(channel);
                 sum += channel as f64;
-                above_one += usize::from(channel > 1.0);
+                above_one += if channel > 1.0 { 1 } else { 0 };
             }
         }
     }
