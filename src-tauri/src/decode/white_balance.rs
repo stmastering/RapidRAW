@@ -281,3 +281,64 @@ pub fn pick_white_balance(sample: [f64; 3], current: WhiteBalance) -> Option<Whi
     let illuminant_xyz = BRADFORD.inverse() * (current.lms() * sample_lms / white_lms);
     WhiteBalance::from_xyz(illuminant_xyz).map(WhiteBalance::clamped)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn white_balance_shift_with_zero_delta_is_identity() {
+        let original = WhiteBalance {
+            temperature: 5200.0,
+            tint: 12.0,
+        };
+        assert_eq!(original.shifted(0.0, 0.0), original);
+    }
+
+    #[test]
+    fn white_balance_shift_respects_supported_limits() {
+        let warm = WhiteBalance {
+            temperature: MIN_TEMPERATURE,
+            tint: MAX_TINT,
+        }
+        .shifted(100_000.0, 100_000.0);
+        assert_eq!(warm.temperature, MAX_TEMPERATURE);
+        assert_eq!(warm.tint, MAX_TINT);
+
+        let cool = WhiteBalance {
+            temperature: MAX_TEMPERATURE,
+            tint: -MAX_TINT,
+        }
+        .shifted(-100_000.0, -100_000.0);
+        assert_eq!(cool.temperature, MIN_TEMPERATURE);
+        assert_eq!(cool.tint, -MAX_TINT);
+    }
+
+    #[test]
+    fn camera_matrix_requires_at_least_three_independent_channels() {
+        assert!(camera_to_xyz(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).is_none());
+        assert!(camera_to_xyz(&[1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn identity_camera_matrix_is_invertible() {
+        let matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let result = camera_to_xyz(&matrix).expect("identity matrix should be invertible");
+        assert_eq!(result.len(), 3);
+        for (actual, expected) in result.iter().zip([
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+        ]) {
+            assert!((*actual - expected).length() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn camera_to_working_rejects_non_positive_neutral() {
+        let matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(camera_to_working(&matrix, &[0.0, 1.0, 1.0]).is_none());
+        assert!(camera_to_working(&matrix, &[-1.0, 1.0, 1.0]).is_none());
+    }
+}
