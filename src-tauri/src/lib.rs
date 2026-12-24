@@ -119,7 +119,69 @@ fn force_c_numeric_locale() {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+fn run_raw_smoke(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 2 {
+        return Err("Usage: rapidraw --raw-smoke <input.raw> <output.png>".into());
+    }
+
+    let input = &args[0];
+    let output = &args[1];
+    let bytes = std::fs::read(input)?;
+    let started = std::time::Instant::now();
+    let developed = decode::raw_processing::develop_raw_image(
+        &bytes,
+        false,
+        2.5,
+        0.5,
+        true,
+        false,
+        None,
+    )?;
+
+    let width = developed.image.width();
+    let height = developed.image.height();
+    let pixels = developed.image.to_rgb32f();
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    let mut finite = 0usize;
+    let mut above_one = 0usize;
+    let mut samples = 0usize;
+    for pixel in pixels.pixels() {
+        for channel in pixel.0 {
+            samples += 1;
+            if channel.is_finite() {
+                finite += 1;
+                min = min.min(channel);
+                max = max.max(channel);
+                sum += channel as f64;
+                above_one += usize::from(channel > 1.0);
+            }
+        }
+    }
+
+    developed.image.to_rgb8().save(output)?;
+    println!(
+        "RAW_SMOKE input={input} output={output} size={width}x{height} finite={finite}/{samples} min={min:.6} max={max:.6} mean={:.6} above_one={above_one} elapsed_ms={}",
+        if finite == 0 { 0.0 } else { sum / finite as f64 },
+        started.elapsed().as_millis(),
+    );
+    if finite != samples {
+        return Err("Developed image contains non-finite channel values".into());
+    }
+    Ok(())
+}
+
 pub fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--raw-smoke") {
+        if let Err(error) = run_raw_smoke(&args[1..]) {
+            eprintln!("RAW smoke failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     force_c_numeric_locale();
 
