@@ -868,8 +868,8 @@ mod tests {
 
     #[test]
     fn reflected_coordinates_stay_inside_domain_and_preserve_cfa_phase() {
-        let (lo, len, period) = (10, 6, 2);
-        for coordinate in -32..48 {
+        let (lo, len, period) = (10, 64, 2);
+        for coordinate in (lo - 40)..(lo + len as isize + 40) {
             let mapped = fold(coordinate, lo, len, period);
             assert!((lo..lo + len).contains(&mapped));
             assert_eq!(coordinate.rem_euclid(period as isize), (mapped as isize).rem_euclid(period as isize));
