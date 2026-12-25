@@ -345,6 +345,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_MOTIONPRO_ENGINE").is_some() {
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-env-changed=RAPIDRAW_RUNTIME_DIR");
+        tauri_build::build();
         return;
     }
 
