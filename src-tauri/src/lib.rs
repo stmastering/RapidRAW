@@ -31,6 +31,7 @@ mod library;
 mod masks;
 mod merge;
 mod metadata;
+pub mod motionpro_engine;
 mod platform;
 mod render;
 mod retouch;
