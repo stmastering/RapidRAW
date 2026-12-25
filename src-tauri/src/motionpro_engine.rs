@@ -65,3 +65,21 @@ pub fn develop_raw_to_linear_rgb32f(
     }
     Ok(image)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{RawDevelopOptions, develop_raw_to_linear_rgb32f};
+
+    #[test]
+    fn rejects_empty_raw_source() {
+        assert!(develop_raw_to_linear_rgb32f(&[], RawDevelopOptions::default()).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_denoise_amount() {
+        let options = RawDevelopOptions { denoise: f32::NAN, ..Default::default() };
+        assert!(develop_raw_to_linear_rgb32f(b"not a RAW file", options).is_err());
+        let options = RawDevelopOptions { denoise: 1.01, ..Default::default() };
+        assert!(develop_raw_to_linear_rgb32f(b"not a RAW file", options).is_err());
+    }
+}
