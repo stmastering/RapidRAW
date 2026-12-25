@@ -340,6 +340,14 @@ fn ensure_ffmpeg(target_os: &str, target_arch: &str, dest_dir: &Path) {
 }
 
 fn main() {
+    // MotionPro embeds only the RAW engine. It does not need RapidRAW's
+    // bundled ONNX Runtime or FFmpeg application resources.
+    if env::var_os("CARGO_FEATURE_MOTIONPRO_ENGINE").is_some() {
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-env-changed=RAPIDRAW_RUNTIME_DIR");
+        return;
+    }
+
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
 
