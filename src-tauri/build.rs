@@ -345,6 +345,8 @@ fn main() {
     if env::var_os("CARGO_FEATURE_MOTIONPRO_ENGINE").is_some() {
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-env-changed=RAPIDRAW_RUNTIME_DIR");
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        fs::create_dir_all(manifest_dir.join("resources")).unwrap();
         tauri_build::build();
         return;
     }
