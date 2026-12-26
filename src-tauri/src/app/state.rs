@@ -444,9 +444,9 @@ impl AppState {
             thumbnail_manager: ThumbnailManager::new(),
             memory_budget: crate::app::memory_budget::MemoryBudget::from_total_ram(0.6),
             metadata_manager: MetadataManager::new(),
-            camera_session: Mutex::new(integrations::tethering::CameraSession::new()),
+            camera_session: Mutex::new(crate::integrations::tethering::CameraSession::new()),
             viewer: Mutex::new(ViewerState {
-                background: render::gpu::display::DisplayTransform::default().bg_secondary,
+                background: crate::render::gpu::display::DisplayTransform::default().bg_secondary,
                 session: ViewerSession::default(),
             }),
         }
