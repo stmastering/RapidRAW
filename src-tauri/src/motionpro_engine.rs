@@ -93,7 +93,7 @@ mod tests {
 /// that use the embedded render pipeline. The host must provide a webview window
 /// named `main` when GPU surface presentation is enabled.
 #[cfg(feature = "motionpro-engine")]
-pub fn setup_embedded<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), String> {
+pub fn setup_embedded(app: &mut tauri::App) -> Result<(), String> {
     use tauri::Manager;
 
     let app_handle = app.handle().clone();
