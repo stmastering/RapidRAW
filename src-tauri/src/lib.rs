@@ -665,56 +665,7 @@ pub fn run() {
 
             Ok(())
         })
-        .manage(AppState {
-            window_setup_complete: AtomicBool::new(false),
-            original_image: Mutex::new(None),
-            cached_preview: Mutex::new(None),
-            viewer_cached_preview: Mutex::new(None),
-            gpu_context: Mutex::new(None),
-            gpu_image_cache: Mutex::new(None),
-            viewer_gpu_image_cache: Mutex::new(None),
-            gpu_processor: Mutex::new(None),
-            ai_state: Mutex::new(None),
-            ai_init_lock: TokioMutex::new(()),
-            active_ai_tasks: Mutex::new(HashMap::new()),
-            export_task_token: Arc::new(Mutex::new(None)),
-            merge_session: Arc::new(Mutex::new(None)),
-            merge_generation: Arc::new(AtomicU64::new(0)),
-            lut_cache: Mutex::new(LutCache::new(LUT_CACHE_BUDGET_BYTES)),
-            swatch_lut_cache: Mutex::new(LutCache::new(SWATCH_LUT_CACHE_BUDGET_BYTES)),
-            pending_open_paths: Mutex::new(Vec::new()),
-            open_generation: AtomicUsize::new(0),
-            pending_edit_session: Mutex::new(None),
-            thumbnail_progress: Mutex::new(ThumbnailProgressTracker { total: 0, completed: 0 }),
-            preview_worker_tx: Mutex::new(None),
-            analytics_worker_tx: Mutex::new(None),
-            analytics_channel: Mutex::new(None),
-            mask_cache: Mutex::new(HashMap::new()),
-            patch_cache: Mutex::new(HashMap::new()),
-            uncropped_source_cache: Mutex::new(HashMap::new()),
-            thumbnail_source_cache: Mutex::new(HashMap::new()),
-            load_image_generation: Arc::new(AtomicUsize::new(0)),
-            image_load_epoch: AtomicUsize::new(0),
-            full_warped_cache: Mutex::new(None),
-            full_warped_build_lock: Mutex::new(()),
-            lazy_mask_source_cache: Mutex::new(None),
-            lazy_mask_source_lock: Mutex::new(()),
-            wgpu_presented_generation: AtomicUsize::new(usize::MAX),
-            base_cache: Mutex::new(None),
-            base_build_lock: Mutex::new(()),
-            working_cache: Mutex::new(None),
-            decoded_image_cache: Mutex::new(DecodedImageCache::new(5)),
-            decode_flights: Default::default(),
-            image_preloader: Default::default(),
-            thumbnail_manager: ThumbnailManager::new(),
-            memory_budget: crate::app::memory_budget::MemoryBudget::from_total_ram(0.6),
-            metadata_manager: MetadataManager::new(),
-            camera_session: Mutex::new(integrations::tethering::CameraSession::new()),
-            viewer: Mutex::new(ViewerState {
-                background: render::gpu::display::DisplayTransform::default().bg_secondary,
-                session: ViewerSession::default(),
-            }),
-        })
+        .manage(AppState::new())
         .manage(video::VideoState::default())
         .manage(crate::video::jobs::JobManager::default())
         .invoke_handler(tauri::generate_handler![
