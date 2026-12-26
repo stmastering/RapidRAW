@@ -173,3 +173,132 @@ pub fn render_preview_with_gpu(
         crate::render::gpu::processor::RenderOutputPrecision::EightBit,
     )
 }
+
+/// Render directly into RapidRAW's native WGPU display surface.
+///
+/// Unlike the CPU-readback preview API, this requests a display output from
+/// RapidRAW's renderer. The renderer keeps the result on the GPU and skips
+/// CPU readback. The host must provide a visible Tauri window named main.
+#[cfg(feature = "motionpro-engine")]
+pub fn render_preview_to_display(
+    app_handle: &tauri::AppHandle,
+    source_image: &DynamicImage,
+    path: &str,
+    adjustments: &Value,
+    is_raw: bool,
+    as_shot: AsShot,
+) -> Result<(), String> {
+    use tauri::Manager;
+
+    let state = app_handle.state::<crate::app::state::AppState>();
+    let context = crate::render::gpu::context::get_or_init_gpu_context(&state, app_handle)?;
+    if context.display.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return Err("RapidRAW native WGPU display surface is unavailable".to_string());
+    }
+
+    let render_options =
+        crate::render::options::resolve_render_options_from_handle(app_handle, is_raw);
+    let all_adjustments = crate::render::uniforms::get_all_adjustments_from_json(
+        adjustments,
+        is_raw,
+        as_shot,
+        render_options,
+    );
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_image.as_bytes().hash(&mut hasher);
+    path.hash(&mut hasher);
+    let source = crate::render::source::RenderSource::new(
+        source_image,
+        hasher.finish(),
+        adjustments,
+        crate::render::source::SourceTransform::from_adjustments(path, adjustments),
+    );
+    let request = crate::render::gpu::processor::RenderRequest {
+        adjustments: all_adjustments,
+        mask_bitmaps: &[],
+        mask_cache_key: None,
+        lut: None,
+        roi: None,
+        hsl_probe: false,
+        motion_blur: crate::effects::motion_blur::MotionBlurs {
+            blurs: Vec::new(),
+            depth: None,
+        },
+    };
+    let display_output = crate::render::gpu::display::DisplayOutput {
+        target: crate::app::state::PreviewTarget::Editor,
+        layer: crate::render::gpu::display::DisplayLayer::Edited,
+        to_viewer: false,
+        content: crate::render::gpu::display::display_content_key(path),
+        precision: crate::render::gpu::processor::RenderOutputPrecision::EightBit,
+        cutout: None,
+    };
+
+    crate::render::gpu::output::process_and_get_dynamic_image_with_analytics(
+        &context,
+        &state,
+        &source,
+        request,
+        "motionpro-native-display",
+        Some(display_output),
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Geometry for positioning RapidRAW's native display over the editor canvas.
+#[cfg(feature = "motionpro-engine")]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedDisplayTransform {
+    pub path: String,
+    pub window_width: f32,
+    pub window_height: f32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub clip_x: f32,
+    pub clip_y: f32,
+    pub clip_width: f32,
+    pub clip_height: f32,
+    pub bg_primary: [f32; 4],
+    pub bg_secondary: [f32; 4],
+}
+
+/// Synchronize the native WGPU surface with the host's editor canvas.
+#[cfg(feature = "motionpro-engine")]
+#[tauri::command]
+pub fn update_embedded_display_transform(
+    app_handle: tauri::AppHandle,
+    payload: EmbeddedDisplayTransform,
+) -> Result<bool, String> {
+    use tauri::Manager;
+
+    let state = app_handle.state::<crate::app::state::AppState>();
+    let Some(context) = crate::render::gpu::context::current_gpu_context(&state) else {
+        return Ok(false);
+    };
+    let mut display_lock = context.display.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(display) = display_lock.as_mut() else {
+        return Ok(false);
+    };
+
+    let content = crate::render::gpu::display::display_content_key(&payload.path);
+    let rect_applied = display.place_editor_rect(
+        &context.device,
+        Some(content),
+        [payload.x, payload.y, payload.width, payload.height],
+    );
+    display.latest_transform.clip = [
+        payload.clip_x,
+        payload.clip_y,
+        payload.clip_width,
+        payload.clip_height,
+    ];
+    display.latest_transform.window = [payload.window_width, payload.window_height];
+    display.set_backgrounds(payload.bg_primary, payload.bg_secondary);
+    let presented = display.flush(&context.device, &context.queue);
+    Ok(rect_applied && presented)
+}
