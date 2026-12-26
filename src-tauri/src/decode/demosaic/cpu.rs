@@ -1,912 +1,348 @@
-use std::sync::LazyLock;
+use crate::render::color_space::{BRADFORD, WHITE_D65, WORKING, chromaticity_to_xyz};
+use glam::{DMat3, DVec3, Mat3};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use glam::{Vec3, Vec4, Vec4Swizzles};
-use rawler::imgop::Rect;
-use rayon::prelude::*;
+pub const MIN_TEMPERATURE: f64 = 2000.0;
+pub const MAX_TEMPERATURE: f64 = 50000.0;
+pub const MAX_TINT: f64 = 150.0;
+pub const MIRED_PER_RELATIVE_UNIT: f64 = 1.5;
+pub const TINT_PER_RELATIVE_UNIT: f64 = 1.5;
 
-use super::{Mosaic, Pattern};
+const TINT_SCALE: f64 = -3000.0;
+const ILLUMINANT_A_TEMPERATURE: f64 = 2856.0;
+const ILLUMINANT_D65_TEMPERATURE: f64 = 6504.0;
+const MIN_LMS_FRACTION_OF_LOCUS: f64 = 0.25;
 
-const TILE: usize = 256;
+const ROBERTSON_ISOTHERMS: [[f64; 4]; 31] = [
+    [0.0, 0.18006, 0.26352, -0.24341],
+    [10.0, 0.18066, 0.26589, -0.25479],
+    [20.0, 0.18133, 0.26846, -0.26876],
+    [30.0, 0.18208, 0.27119, -0.28539],
+    [40.0, 0.18293, 0.27407, -0.30470],
+    [50.0, 0.18388, 0.27709, -0.32675],
+    [60.0, 0.18494, 0.28021, -0.35156],
+    [70.0, 0.18611, 0.28342, -0.37915],
+    [80.0, 0.18740, 0.28668, -0.40955],
+    [90.0, 0.18880, 0.28997, -0.44278],
+    [100.0, 0.19032, 0.29326, -0.47888],
+    [125.0, 0.19462, 0.30141, -0.58204],
+    [150.0, 0.19962, 0.30921, -0.70471],
+    [175.0, 0.20525, 0.31647, -0.84901],
+    [200.0, 0.21142, 0.32312, -1.0182],
+    [225.0, 0.21807, 0.32909, -1.2168],
+    [250.0, 0.22511, 0.33439, -1.4512],
+    [275.0, 0.23247, 0.33904, -1.7298],
+    [300.0, 0.24010, 0.34308, -2.0637],
+    [325.0, 0.24792, 0.34655, -2.4681],
+    [350.0, 0.25591, 0.34951, -2.9641],
+    [375.0, 0.26400, 0.35200, -3.5814],
+    [400.0, 0.27218, 0.35407, -4.3633],
+    [425.0, 0.28039, 0.35577, -5.3762],
+    [450.0, 0.28863, 0.35714, -6.7262],
+    [475.0, 0.29685, 0.35823, -8.5955],
+    [500.0, 0.30505, 0.35907, -11.324],
+    [525.0, 0.31320, 0.35968, -15.628],
+    [550.0, 0.32129, 0.36011, -23.325],
+    [575.0, 0.32931, 0.36038, -40.770],
+    [600.0, 0.33724, 0.36051, -116.45],
+];
 
-const EPS: f32 = 1e-5;
-const EPSSQ: f32 = 1e-10;
-const CARDINAL_FLAT: f32 = EPS + 1e-4;
-const CARDINAL_EDGE: f32 = EPS + 1e-3;
-const DEBIAS: [f32; 7] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
-const DEBIAS_NORM: f32 = 1.0 / 64.0;
-const DEBIAS_LIMIT: f32 = 0.04;
-const RB_EPS: f32 = 1e-5;
-const RB_SHOT: f32 = 1e-4;
-const RB_SIGMA: f32 = 1.5;
-const RB_TINY: f32 = 1e-20;
-const RB_RADIUS: usize = 4;
-const RB_AREA: f32 = 81.0;
-
-const STATE: usize = 0;
-const STATS: usize = 2;
-const COEF: usize = 6;
-const CRIT: usize = 9;
-const EDGES: usize = STATS;
-const SMOOTH: usize = COEF;
-const TENTATIVE: usize = STATE;
-const REFINED: usize = 1;
-
-const DIAGONALS: [[isize; 2]; 4] = [[1, 0], [0, 1], [1, 1], [-1, 1]];
-
-static GAUSS: LazyLock<([f32; 11], f32)> = LazyLock::new(|| {
-    let kernel = std::array::from_fn(|s| (-0.5 * sq((s as f32 - 5.0) / RB_SIGMA)).exp());
-    (kernel, kernel.iter().sum())
-});
-
-type Stage = (fn(&mut Tile, [usize; 2]), [usize; 2]);
-type Output = (fn(&Tile, usize) -> [f32; 3], [usize; 2]);
-
-const BAYER: (&[Stage], Output) = (
-    &[
-        (Tile::rcd_vh, [4, 4]),
-        (Tile::rcd_green, [4, 4]),
-        (Tile::rcd_debias_h, [3, 0]),
-        (Tile::rcd_debias_v, [0, 3]),
-        (Tile::rb_prepare, [2, 2]),
-        (Tile::rb_stats, [RB_RADIUS, 0]),
-        (Tile::rb_coef, [0, RB_RADIUS]),
-        (Tile::rb_average, [RB_RADIUS, 0]),
-        (Tile::rb_tentative, [0, RB_RADIUS]),
-        (Tile::rb_residual, [1, 1]),
-        (Tile::rb_edges, [1, 1]),
-        (Tile::rb_smooth, [5, 0]),
-    ],
-    (Tile::rb_out, [0, 5]),
-);
-
-const MARKESTEIJN: (&[Stage], Output) = (
-    &[
-        (Tile::xt_minmax, [2, 2]),
-        (Tile::xt_green, [3, 3]),
-        (|tile, reach| tile.xt_solitary(reach, 0), [2, 2]),
-        (|tile, reach| tile.xt_redblue(reach, 0), [3, 3]),
-        (|tile, reach| tile.xt_greens(reach, 0), [2, 2]),
-        (|tile, reach| tile.xt_recalc(reach, 0), [2, 2]),
-        (|tile, reach| tile.xt_commit(reach, 0), [0, 0]),
-        (|tile, reach| tile.xt_solitary(reach, 4), [2, 2]),
-        (|tile, reach| tile.xt_redblue(reach, 4), [3, 3]),
-        (|tile, reach| tile.xt_greens(reach, 4), [2, 2]),
-        (|tile, reach| tile.xt_recalc(reach, 4), [2, 2]),
-        (|tile, reach| tile.xt_commit(reach, 4), [0, 0]),
-        (|tile, reach| tile.xt_solitary(reach, 4), [2, 2]),
-        (|tile, reach| tile.xt_redblue(reach, 4), [3, 3]),
-        (|tile, reach| tile.xt_greens(reach, 4), [2, 2]),
-        (Tile::xt_drv, [1, 1]),
-        (Tile::xt_homo, [1, 1]),
-    ],
-    (Tile::xt_out, [2, 2]),
-);
-
-fn cardinal_eps(grad: f32) -> f32 {
-    let u = ((grad - CARDINAL_FLAT) / (CARDINAL_EDGE - CARDINAL_FLAT)).clamp(0.0, 1.0);
-    let smooth = u * u * (3.0 - 2.0 * u);
-    CARDINAL_FLAT - (CARDINAL_FLAT - EPS) * smooth
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct WhiteBalance {
+    pub temperature: f64,
+    pub tint: f64,
 }
 
-fn sq(v: f32) -> f32 {
-    v * v
+fn isotherm_direction(slope: f64) -> (f64, f64) {
+    let len = (1.0 + slope * slope).sqrt();
+    (1.0 / len, slope / len)
 }
 
-fn shifted(i: usize, offset: isize) -> usize {
-    i.wrapping_add_signed(offset)
-}
-
-fn region(w: usize, h: usize, [rx, ry]: [usize; 2]) -> impl Iterator<Item = (usize, usize, usize)> {
-    (ry..h - ry).flat_map(move |y| (rx..w - rx).map(move |x| (x, y, y * w + x)))
-}
-
-fn fold(v: isize, lo: usize, len: usize, period: isize) -> usize {
-    let (lo, hi) = (lo as isize, (lo + len) as isize);
-    let mut r = v;
-    if v < lo {
-        r = 2 * lo - v;
-        r -= (r - v).rem_euclid(period);
-        if r < lo {
-            r += period;
-        }
-    } else if v >= hi {
-        r = 2 * (hi - 1) - v;
-        r += (v - r).rem_euclid(period);
-        if r >= hi {
-            r -= period;
-        }
-    }
-    r.clamp(lo, hi - 1) as usize
-}
-
-fn window<const N: usize>(b1: &[Vec4], n: usize, plane: usize, i: usize, step: usize) -> [Vec4; N] {
-    let mut sums = [Vec4::ZERO; N];
-    for q in (i - RB_RADIUS * step..=i + RB_RADIUS * step).step_by(step) {
-        for (k, sum) in sums.iter_mut().enumerate() {
-            *sum += b1[(plane + k) * n + q];
-        }
-    }
-    sums
-}
-
-fn color_coef(s0: Vec4, s1: Vec4) -> ([f32; 2], [f32; 3]) {
-    let n = s0.x.max(1e-12);
-    let mg = s0.y / n;
-    let mx = s0.z / n;
-    let a = (s1.y / n - mg * mx) / (s0.w / n - mg * mg + RB_EPS + RB_SHOT * mg);
-    let b = mx - a * mg;
-    let a2 = s1.z / (s1.w + RB_EPS + RB_SHOT * 20.0 * s0.y);
-    let b2 = mx - a2 * mg;
-    let e = (s1.x - 2.0 * a2 * s1.y - 2.0 * b2 * s0.z
-        + a2 * a2 * s0.w
-        + 2.0 * a2 * b2 * s0.y
-        + b2 * b2 * s0.x)
-        / n;
-    let wt = 1.0 / e.max(1e-10);
-    ([a, b], [wt * a2, wt * b2, wt])
-}
-
-fn yuv(c: Vec4) -> Vec3 {
-    let y = 0.2627 * c.x + 0.6780 * c.y + 0.0593 * c.z;
-    Vec3::new(y, (c.z - y) * 0.56433, (c.x - y) * 0.67815)
-}
-
-struct Tile {
-    w: usize,
-    h: usize,
-    n: usize,
-    phase: [usize; 2],
-    solitary: [usize; 2],
-    hex: [[[isize; 8]; 3]; 3],
-    tint: Vec<u8>,
-    cfa: Vec<f32>,
-    b0: Vec<[f32; 2]>,
-    b1: Vec<Vec4>,
-    b2: Vec<f32>,
-    words: Vec<u32>,
-}
-
-impl Tile {
-    fn new(pattern: Pattern, texels: usize) -> Self {
-        let [_, _, b1, b2, words] = pattern.texel_bytes().map(|bytes| bytes as usize);
-        Self {
-            w: 0,
-            h: 0,
-            n: 0,
-            phase: [0; 2],
-            solitary: [0; 2],
-            hex: Default::default(),
-            tint: vec![0; texels],
-            cfa: vec![0.0; texels],
-            b0: vec![[0.0; 2]; texels],
-            b1: vec![Vec4::ZERO; texels * b1 / 16],
-            b2: vec![0.0; texels * b2 / 4],
-            words: vec![0; texels * words / 4],
-        }
+impl WhiteBalance {
+    pub fn reference() -> Self {
+        Self::from_xy(WHITE_D65.x, WHITE_D65.y)
     }
 
-    fn load(&mut self, mosaic: &Mosaic, origin: [isize; 2], w: usize, h: usize) {
-        self.w = w;
-        self.h = h;
-        self.n = w * h;
-        self.phase = origin.map(|o| o.rem_euclid(6) as usize);
-        self.solitary = [
-            (origin[0] - mosaic.solitary[1] as isize).rem_euclid(3) as usize,
-            (origin[1] - mosaic.solitary[0] as isize).rem_euclid(3) as usize,
-        ];
-        self.hex = mosaic
-            .hex
-            .map(|row| row.map(|site| site.map(|[dx, dy]| dy as isize * w as isize + dx as isize)));
-
-        let period = mosaic.pattern.period() as isize;
-        let domain = mosaic.domain;
-        let pedestal = mosaic.lift()[3];
-        let columns: Vec<usize> = (0..w)
-            .map(|x| fold(origin[0] + x as isize, domain.p.x, domain.d.w, period))
-            .collect();
-        for y in 0..h {
-            let ay = fold(origin[1] + y as isize, domain.p.y, domain.d.h, period);
-            let line = ay * mosaic.stride;
-            let colors = &mosaic.colors[(self.phase[1] + y) % 6];
-            for (x, &ax) in columns.iter().enumerate() {
-                let color = colors[(self.phase[0] + x) % 6];
-                let black = mosaic.black[(ay & 1) * 2 + (ax & 1)];
-                self.tint[y * w + x] = color;
-                self.cfa[y * w + x] =
-                    ((mosaic.sample(line + ax) - black) * mosaic.scale + pedestal).max(0.0)
-                        * mosaic.wb[color as usize];
-            }
+    fn from_xyz(xyz: DVec3) -> Option<Self> {
+        let sum = xyz.element_sum();
+        if !sum.is_finite() || sum <= 0.0 || xyz.y <= 0.0 {
+            return None;
         }
+        Some(Self::from_xy(xyz.x / sum, xyz.y / sum))
     }
 
-    fn rcd_vh(&mut self, reach: [usize; 2]) {
-        let Self { w, h, cfa, b0, .. } = self;
-        let w = *w;
-        let hpf = |i: usize, s: usize| {
-            sq(cfa[i - 3 * s] - cfa[i - s] - cfa[i + s] + cfa[i + 3 * s]
-                - 3.0 * (cfa[i - 2 * s] + cfa[i + 2 * s])
-                + 6.0 * cfa[i])
-        };
-        for (_, _, i) in region(w, *h, reach) {
-            let v = EPSSQ.max(hpf(i - w, w) + hpf(i, w) + hpf(i + w, w));
-            let hz = EPSSQ.max(hpf(i - 1, 1) + hpf(i, 1) + hpf(i + 1, 1));
-            let lowpass = cfa[i]
-                + 0.5 * (cfa[i - w] + cfa[i + w] + cfa[i - 1] + cfa[i + 1])
-                + 0.25 * (cfa[i - w - 1] + cfa[i - w + 1] + cfa[i + w - 1] + cfa[i + w + 1]);
-            b0[i] = [v / (v + hz), lowpass];
-        }
-    }
+    pub fn from_xy(x: f64, y: f64) -> Self {
+        let denom = 1.5 - x + 6.0 * y;
+        let u = 2.0 * x / denom;
+        let v = 3.0 * y / denom;
 
-    fn rcd_green(&mut self, reach: [usize; 2]) {
-        let Self {
-            w,
-            h,
-            tint,
-            cfa,
-            b0,
-            b2,
-            ..
-        } = self;
-        let row = *w as isize;
-        for (_, _, i) in region(*w, *h, reach) {
-            let c0 = cfa[i];
-            if tint[i] == 1 {
-                b2[i] = c0;
-                continue;
-            }
-            let mos = |o: isize| cfa[shifted(i, o)];
-            let vh = |o: isize| b0[shifted(i, o)][0];
-            let lowpass = |o: isize| b0[shifted(i, o)][1];
-            let grad = |o: isize| {
-                EPS + (mos(o) - mos(-o)).abs()
-                    + (c0 - mos(2 * o)).abs()
-                    + (mos(o) - mos(3 * o)).abs()
-                    + (mos(2 * o) - mos(4 * o)).abs()
-            };
-            let (north, south, west, east) = (grad(-row), grad(row), grad(-1), grad(1));
-            let l = lowpass(0);
-            let num = l + l + cardinal_eps(north.max(south).max(west.max(east)));
-            let est = |o: isize| mos(o) * num / (EPS + l + lowpass(2 * o));
-            let v_est = (south * est(-row) + north * est(row)) / (north + south);
-            let h_est = (west * est(1) + east * est(-1)) / (east + west);
-            let center = vh(0);
-            let around = 0.25 * (vh(-row - 1) + vh(-row + 1) + vh(row - 1) + vh(row + 1));
-            let disc = if (0.5 - center).abs() < (0.5 - around).abs() {
-                around
-            } else {
-                center
-            }
-            .clamp(0.0, 1.0);
-            b2[i] = v_est * (1.0 - disc) + h_est * disc;
-        }
-    }
+        let mut last_distance = 0.0;
+        let mut last_direction = (0.0, 0.0);
+        for i in 1..ROBERTSON_ISOTHERMS.len() {
+            let [mired, iso_u, iso_v, slope] = ROBERTSON_ISOTHERMS[i];
+            let direction = isotherm_direction(slope);
+            let distance = (v - iso_v) * direction.0 - (u - iso_u) * direction.1;
+            let is_last = i == ROBERTSON_ISOTHERMS.len() - 1;
 
-    fn rcd_debias_h(&mut self, reach: [usize; 2]) {
-        let Self {
-            w, h, tint, b0, b2, ..
-        } = self;
-        for (_, _, i) in region(*w, *h, reach) {
-            let mut sums = [0.0f32; 2];
-            for (k, weight) in DEBIAS.iter().enumerate() {
-                let q = i + k - 3;
-                let g = b2[q];
-                sums[0] += weight * if tint[q] == 1 { -g } else { g };
-                sums[1] += weight * g;
-            }
-            b0[i] = sums.map(|sum| sum * DEBIAS_NORM);
-        }
-    }
-
-    fn rcd_debias_v(&mut self, reach: [usize; 2]) {
-        let Self {
-            w, h, tint, b0, b2, ..
-        } = self;
-        let w = *w;
-        for (_, _, i) in region(w, *h, reach) {
-            if tint[i] == 1 {
-                continue;
-            }
-            let mut sums = [0.0f32; 2];
-            for (k, weight) in DEBIAS.iter().enumerate() {
-                let [modulated, level] = b0[i + k * w - 3 * w];
-                sums[0] += weight * modulated;
-                sums[1] += weight * level;
-            }
-            let limit = DEBIAS_LIMIT * sums[1] * DEBIAS_NORM;
-            b2[i] -= (2.0 * sums[0] * DEBIAS_NORM).max(-limit).min(limit);
-        }
-    }
-
-    fn rb_prepare(&mut self, reach: [usize; 2]) {
-        let Self {
-            w,
-            h,
-            n,
-            tint,
-            cfa,
-            b1,
-            b2,
-            ..
-        } = self;
-        let (w, n) = (*w, *n);
-        for (_, _, i) in region(w, *h, reach) {
-            let mut state = [Vec4::ZERO; 2];
-            if tint[i] != 1 {
-                let laplacian = |plane: &[f32]| {
-                    4.0 * plane[i]
-                        - plane[i - 2]
-                        - plane[i + 2]
-                        - plane[i - 2 * w]
-                        - plane[i + 2 * w]
-                };
-                let (g, x) = (b2[i], cfa[i]);
-                let (lg, lx) = (laplacian(b2), laplacian(cfa));
-                state = [
-                    Vec4::new(1.0, g, x, g * g),
-                    Vec4::new(x * x, g * x, lg * lx, lg * lg),
-                ];
-            }
-            b1[STATE * n + i] = state[0];
-            b1[(STATE + 1) * n + i] = state[1];
-        }
-    }
-
-    fn rb_stats(&mut self, reach: [usize; 2]) {
-        let Self {
-            w, h, n, tint, b1, ..
-        } = self;
-        let n = *n;
-        for (_, _, i) in region(*w, *h, reach) {
-            let mut sums = [Vec4::ZERO; 4];
-            for q in i - RB_RADIUS..=i + RB_RADIUS {
-                let slot = if tint[q] == 0 { 0 } else { 2 };
-                sums[slot] += b1[STATE * n + q];
-                sums[slot + 1] += b1[(STATE + 1) * n + q];
-            }
-            for (k, sum) in sums.into_iter().enumerate() {
-                b1[(STATS + k) * n + i] = sum;
-            }
-        }
-    }
-
-    fn rb_coef(&mut self, reach: [usize; 2]) {
-        let Self { w, h, n, b1, .. } = self;
-        let (w, n) = (*w, *n);
-        for (_, _, i) in region(w, *h, reach) {
-            let [m0, m1, m2, m3] = window(b1, n, STATS, i, w);
-            let (r_ri, r_ml) = color_coef(m0 / RB_AREA, m1 / RB_AREA);
-            let (b_ri, b_ml) = color_coef(m2 / RB_AREA, m3 / RB_AREA);
-            b1[COEF * n + i] = Vec4::new(r_ri[0], r_ri[1], b_ri[0], b_ri[1]);
-            b1[(COEF + 1) * n + i] = Vec4::new(r_ml[0], r_ml[1], r_ml[2], b_ml[0]);
-            b1[(COEF + 2) * n + i] = Vec4::new(b_ml[1], b_ml[2], 0.0, 0.0);
-        }
-    }
-
-    fn rb_average(&mut self, reach: [usize; 2]) {
-        let Self { w, h, n, b1, .. } = self;
-        let n = *n;
-        for (_, _, i) in region(*w, *h, reach) {
-            let sums: [Vec4; 3] = window(b1, n, COEF, i, 1);
-            for (k, sum) in sums.into_iter().enumerate() {
-                b1[(STATS + k) * n + i] = sum;
-            }
-        }
-    }
-
-    fn rb_tentative(&mut self, reach: [usize; 2]) {
-        let Self {
-            w, h, n, b1, b2, ..
-        } = self;
-        let (w, n) = (*w, *n);
-        for (_, _, i) in region(w, *h, reach) {
-            let [s0, s1, s2] = window(b1, n, STATS, i, w);
-            let g = b2[i];
-            b1[TENTATIVE * n + i] = Vec4::new(
-                (s0.x * g + s0.y) / RB_AREA,
-                (s1.x * g + s1.y) / s1.z,
-                (s0.z * g + s0.w) / RB_AREA,
-                (s1.w * g + s2.x) / s2.y,
-            );
-        }
-    }
-
-    fn rb_residual(&mut self, reach: [usize; 2]) {
-        let Self {
-            w,
-            h,
-            n,
-            tint,
-            cfa,
-            b1,
-            b2,
-            ..
-        } = self;
-        let n = *n;
-        let row = *w as isize;
-        for (_, _, i) in region(*w, *h, reach) {
-            let mut resid = Vec4::ZERO;
-            let mut base = [0.0f32; 2];
-            for dy in -1..=1isize {
-                for dx in -1..=1isize {
-                    let q = shifted(i, dy * row + dx);
-                    let color = tint[q];
-                    if color == 1 {
-                        continue;
-                    }
-                    let k = match (dx == 0, dy == 0) {
-                        (true, true) => 1.0,
-                        (false, false) => 0.25,
-                        _ => 0.5,
-                    };
-                    let c = cfa[q];
-                    let t = b1[TENTATIVE * n + q];
-                    if color == 0 {
-                        resid += k * Vec4::new(c - t.x, c - t.y, 0.0, 0.0);
-                        base[0] += k * (c - b2[q]);
-                    } else {
-                        resid += k * Vec4::new(0.0, 0.0, c - t.z, c - t.w);
-                        base[1] += k * (c - b2[q]);
-                    }
-                }
-            }
-            let t = b1[TENTATIVE * n + i];
-            let [red, blue] = base.map(|b| b2[i] + b);
-            b1[REFINED * n + i] = t + resid;
-            b1[CRIT * n + i] = t - Vec4::new(red, red, blue, blue);
-        }
-    }
-
-    fn rb_edges(&mut self, reach: [usize; 2]) {
-        let Self { w, h, n, b1, .. } = self;
-        let (w, n) = (*w, *n);
-        for (_, _, i) in region(w, *h, reach) {
-            let c = CRIT * n + i;
-            let d = b1[c];
-            let gx = (b1[c + 1] - b1[c - 1]).abs();
-            let gy = (b1[c + w] - b1[c - w]).abs();
-            b1[EDGES * n + i] = d * d * (gx + gy) * 0.5;
-        }
-    }
-
-    fn rb_smooth(&mut self, reach: [usize; 2]) {
-        let Self { w, h, n, b1, .. } = self;
-        let n = *n;
-        let (kernel, total) = &*GAUSS;
-        for (_, _, i) in region(*w, *h, reach) {
-            let mut acc = Vec4::ZERO;
-            for (s, k) in kernel.iter().enumerate() {
-                acc += *k * b1[EDGES * n + i + s - 5];
-            }
-            b1[SMOOTH * n + i] = acc / *total;
-        }
-    }
-
-    fn rb_out(&self, i: usize) -> [f32; 3] {
-        let (kernel, total) = &*GAUSS;
-        let mut acc = Vec4::ZERO;
-        for (s, k) in kernel.iter().enumerate() {
-            acc += *k * self.b1[SMOOTH * self.n + i + s * self.w - 5 * self.w];
-        }
-        let wt = 1.0 / (acc / *total + RB_TINY);
-        let x = self.b1[REFINED * self.n + i] * wt;
-        let mut r = (x.x + x.y) / (wt.x + wt.y);
-        let mut b = (x.z + x.w) / (wt.z + wt.w);
-        match self.tint[i] {
-            0 => r = self.cfa[i],
-            2 => b = self.cfa[i],
-            _ => {}
-        }
-        [r, self.b2[i], b].map(|v| v.max(0.0))
-    }
-
-    fn xt_minmax(&mut self, reach: [usize; 2]) {
-        let Self {
-            w,
-            h,
-            phase,
-            hex,
-            tint,
-            cfa,
-            b0,
-            ..
-        } = self;
-        for (x, y, i) in region(*w, *h, reach) {
-            if tint[i] == 1 {
-                continue;
-            }
-            let site = &hex[(phase[1] + y) % 3][(phase[0] + x) % 3];
-            let mut range = [f32::MAX, 0.0f32];
-            for offset in &site[..6] {
-                let v = cfa[shifted(i, *offset)];
-                range = [range[0].min(v), range[1].max(v)];
-            }
-            b0[i] = range;
-        }
-    }
-
-    fn xt_green(&mut self, reach: [usize; 2]) {
-        let Self {
-            w,
-            h,
-            n,
-            phase,
-            solitary,
-            hex,
-            tint,
-            cfa,
-            b0,
-            b1,
-            ..
-        } = self;
-        let n = *n;
-        for (x, y, i) in region(*w, *h, reach) {
-            let f = tint[i] as usize;
-            let v = cfa[i];
-            let mut init = Vec4::ZERO;
-            init[f] = v;
-            for d in 0..4 {
-                b1[d * n + i] = init;
-            }
-            if f == 1 {
-                continue;
-            }
-            let pick = |o: isize| cfa[shifted(i, o)];
-            let [h0, h1, h2, h3, h4, h5, ..] = hex[(phase[1] + y) % 3][(phase[0] + x) % 3];
-            let est = [
-                (174.0 * (pick(h1) + pick(h0)) - 46.0 * (pick(2 * h1) + pick(2 * h0))) / 256.0,
-                (223.0 * pick(h3) + 33.0 * pick(h2) + 92.0 * (v - pick(-h2))) / 256.0,
-                (164.0 * pick(h4)
-                    + 92.0 * pick(-2 * h4)
-                    + 33.0 * (2.0 * v - pick(3 * h4) - pick(-3 * h4)))
-                    / 256.0,
-                (164.0 * pick(h5)
-                    + 92.0 * pick(-2 * h5)
-                    + 33.0 * (2.0 * v - pick(3 * h5) - pick(-3 * h5)))
-                    / 256.0,
-            ];
-            let [lo, hi] = b0[i];
-            let swap = ((solitary[1] + y) % 3 == 0) as usize;
-            for (k, value) in est.into_iter().enumerate() {
-                b1[(k ^ swap) * n + i].y = value.max(lo).min(hi);
-            }
-        }
-    }
-
-    fn xt_solitary(&mut self, reach: [usize; 2], base: usize) {
-        let Self {
-            w,
-            h,
-            n,
-            solitary,
-            tint,
-            b1,
-            ..
-        } = self;
-        let (w, n) = (*w, *n);
-        for (x, y, i) in region(w, *h, reach) {
-            if (solitary[1] + y) % 3 != 0 || (solitary[0] + x) % 3 != 0 {
-                continue;
-            }
-            for k in 0..4 {
-                let s = (base + k) * n + i;
-                let axis = |unit: usize| {
-                    let g0 = b1[s].y;
-                    let mut out = Vec3::ZERO;
-                    for o in [unit, 2 * unit] {
-                        let c = tint[i + o] as usize;
-                        let (plus, minus) = (b1[s + o], b1[s - o]);
-                        let g = 2.0 * g0 - plus.y - minus.y;
-                        out[c >> 1] = (g + plus[c] + minus[c]) * 0.5;
-                        out.z += sq(plus.y - minus.y - plus[c] + minus[c]) + sq(g);
-                    }
-                    out
-                };
-                let rb = match k {
-                    0 => axis(1),
-                    1 => axis(w),
-                    _ => {
-                        let (horizontal, vertical) = (axis(1), axis(w));
-                        if horizontal.z < vertical.z {
-                            horizontal
-                        } else {
-                            vertical
-                        }
-                    }
-                };
-                b1[s].x = rb.x;
-                b1[s].z = rb.y;
-            }
-        }
-    }
-
-    fn xt_redblue(&mut self, reach: [usize; 2], base: usize) {
-        let Self {
-            w,
-            h,
-            n,
-            solitary,
-            tint,
-            b1,
-            ..
-        } = self;
-        let (w, n) = (*w, *n);
-        for (_, y, i) in region(w, *h, reach) {
-            let own = tint[i] as usize;
-            if own == 1 {
-                continue;
-            }
-            let f = 2 - own;
-            let vertical = (solitary[1] + y) % 3 != 0;
-            let (close, far) = if vertical { (w, 3) } else { (1, 3 * w) };
-            for k in 0..4 {
-                let s = (base + k) * n + i;
-                let g0 = b1[s].y;
-                let slope = |o: usize| (g0 - b1[s + o].y).abs() + (g0 - b1[s - o].y).abs();
-                let use_close = k > 1
-                    || (if vertical { k } else { k ^ 1 }) & 1 != 0
-                    || slope(close) < 2.0 * slope(far);
-                let o = if use_close { close } else { far };
-                let (plus, minus) = (b1[s + o], b1[s - o]);
-                b1[s][f] = (plus[f] + minus[f] + 2.0 * g0 - plus.y - minus.y) * 0.5;
-            }
-        }
-    }
-
-    fn xt_greens(&mut self, reach: [usize; 2], base: usize) {
-        let Self {
-            w,
-            h,
-            n,
-            phase,
-            solitary,
-            hex,
-            tint,
-            b1,
-            ..
-        } = self;
-        let n = *n;
-        for (x, y, i) in region(*w, *h, reach) {
-            if tint[i] != 1 || (solitary[1] + y) % 3 == 0 || (solitary[0] + x) % 3 == 0 {
-                continue;
-            }
-            let site = &hex[(phase[1] + y) % 3][(phase[0] + x) % 3];
-            for k in 0..4 {
-                let s = (base + k) * n + i;
-                let (a, b) = (site[2 * k], site[2 * k + 1]);
-                let g0 = b1[s].y;
-                let (ca, cb) = (b1[shifted(s, a)], b1[shifted(s, b)]);
-                let (red, blue) = if a + b != 0 {
-                    let g = 3.0 * g0 - 2.0 * ca.y - cb.y;
-                    ((g + 2.0 * ca.x + cb.x) / 3.0, (g + 2.0 * ca.z + cb.z) / 3.0)
+            if distance <= 0.0 || is_last {
+                let distance = (-distance).max(0.0);
+                let f = if i == 1 {
+                    0.0
                 } else {
-                    let g = 2.0 * g0 - ca.y - cb.y;
-                    ((g + ca.x + cb.x) * 0.5, (g + ca.z + cb.z) * 0.5)
+                    distance / (last_distance + distance)
                 };
-                b1[s].x = red;
-                b1[s].z = blue;
+                let [prev_mired, prev_u, prev_v, _] = ROBERTSON_ISOTHERMS[i - 1];
+                let locus_u = prev_u * f + iso_u * (1.0 - f);
+                let locus_v = prev_v * f + iso_v * (1.0 - f);
+                let du = direction.0 * (1.0 - f) + last_direction.0 * f;
+                let dv = direction.1 * (1.0 - f) + last_direction.1 * f;
+                let len = (du * du + dv * dv).sqrt();
+                let offset = ((u - locus_u) * du + (v - locus_v) * dv) / len;
+
+                return Self {
+                    temperature: 1.0e6 / (prev_mired * f + mired * (1.0 - f)),
+                    tint: offset * TINT_SCALE,
+                };
             }
+
+            last_distance = distance;
+            last_direction = direction;
+        }
+        unreachable!()
+    }
+
+    pub fn to_xy(self) -> (f64, f64) {
+        let mired = 1.0e6 / self.temperature;
+        let i = ROBERTSON_ISOTHERMS
+            .iter()
+            .skip(1)
+            .position(|row| mired < row[0])
+            .map_or(ROBERTSON_ISOTHERMS.len() - 1, |p| p + 1);
+
+        let [prev_mired, prev_u, prev_v, prev_slope] = ROBERTSON_ISOTHERMS[i - 1];
+        let [next_mired, next_u, next_v, next_slope] = ROBERTSON_ISOTHERMS[i];
+        let f = (next_mired - mired) / (next_mired - prev_mired);
+
+        let prev_direction = isotherm_direction(prev_slope);
+        let next_direction = isotherm_direction(next_slope);
+        let du = prev_direction.0 * f + next_direction.0 * (1.0 - f);
+        let dv = prev_direction.1 * f + next_direction.1 * (1.0 - f);
+        let len = (du * du + dv * dv).sqrt();
+
+        let u = prev_u * f + next_u * (1.0 - f) + du / len * self.tint / TINT_SCALE;
+        let v = prev_v * f + next_v * (1.0 - f) + dv / len * self.tint / TINT_SCALE;
+        let denom = u - 4.0 * v + 2.0;
+        (1.5 * u / denom, v / denom)
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            temperature: self.temperature.clamp(MIN_TEMPERATURE, MAX_TEMPERATURE),
+            tint: self.tint.clamp(-MAX_TINT, MAX_TINT),
         }
     }
 
-    fn xt_recalc(&mut self, reach: [usize; 2], src: usize) {
-        let Self {
-            w,
-            h,
-            n,
-            phase,
-            solitary,
-            hex,
-            tint,
-            b0,
-            b1,
-            b2,
-            ..
-        } = self;
-        let n = *n;
-        for (x, y, i) in region(*w, *h, reach) {
-            let own = tint[i] as usize;
-            if own == 1 {
-                continue;
-            }
-            for k in 0..4 {
-                b2[k * n + i] = b1[(src + k) * n + i].y;
-            }
-            let site = &hex[(phase[1] + y) % 3][(phase[0] + x) % 3];
-            let [lo, hi] = b0[i];
-            let swap = ((solitary[1] + y) % 3 == 0) as usize;
-            for (k, a) in site[3..6].iter().enumerate() {
-                let t = (k + 1) ^ swap;
-                let s = (src + t) * n + i;
-                let (far, near, here) = (b1[shifted(s, -2 * a)], b1[shifted(s, *a)], b1[s]);
-                let value = far.y + 2.0 * near.y - far[own] - 2.0 * near[own] + 3.0 * here[own];
-                b2[t * n + i] = (value / 3.0).max(lo).min(hi);
-            }
+    pub fn shifted(self, relative_temperature: f64, relative_tint: f64) -> Self {
+        if relative_temperature == 0.0 && relative_tint == 0.0 {
+            return self;
         }
+        let mired = 1.0e6 / self.temperature - relative_temperature * MIRED_PER_RELATIVE_UNIT;
+        Self {
+            temperature: 1.0e6 / mired.max(1.0e6 / MAX_TEMPERATURE),
+            tint: self.tint + relative_tint * TINT_PER_RELATIVE_UNIT,
+        }
+        .clamped()
     }
 
-    fn xt_commit(&mut self, reach: [usize; 2], src: usize) {
-        let Self {
-            w,
-            h,
-            n,
-            tint,
-            b1,
-            b2,
-            ..
-        } = self;
-        let n = *n;
-        for (_, _, i) in region(*w, *h, reach) {
-            for k in 0..4 {
-                let mut value = b1[(src + k) * n + i];
-                if tint[i] != 1 {
-                    value.y = b2[k * n + i];
-                }
-                b1[(4 + k) * n + i] = value;
-            }
-        }
+    fn chromaticity_lms(self) -> DVec3 {
+        let (x, y) = self.to_xy();
+        BRADFORD * DVec3::new(x / y, 1.0, (1.0 - x - y) / y)
     }
 
-    fn xt_drv(&mut self, reach: [usize; 2]) {
-        let Self {
-            w, h, n, b1, b2, ..
-        } = self;
-        let n = *n;
-        let row = *w as isize;
-        for (_, _, i) in region(*w, *h, reach) {
-            for d in 0..8 {
-                let [dx, dy] = DIAGONALS[d & 3];
-                let o = dy * row + dx;
-                let s = d * n + i;
-                let t = 2.0 * yuv(b1[s]) - yuv(b1[shifted(s, o)]) - yuv(b1[shifted(s, -o)]);
-                b2[s] = t.dot(t);
-            }
-        }
+    fn lms(self) -> DVec3 {
+        let locus = Self { tint: 0.0, ..self }.chromaticity_lms();
+        self.chromaticity_lms()
+            .max(locus * MIN_LMS_FRACTION_OF_LOCUS)
     }
 
-    fn xt_homo(&mut self, reach: [usize; 2]) {
-        let Self {
-            w, h, n, b2, words, ..
-        } = self;
-        let (w, n) = (*w, *n);
-        for (_, _, i) in region(w, *h, reach) {
-            let threshold = 8.0 * (0..8).map(|d| b2[d * n + i]).fold(f32::MAX, f32::min);
-            let mut packed = 0u32;
-            for d in 0..8 {
-                let s = d * n + i;
-                let mut count = 0u32;
-                for q in [s - w, s, s + w] {
-                    count += b2[q - 1..=q + 1]
-                        .iter()
-                        .filter(|&&v| v <= threshold)
-                        .count() as u32;
-                }
-                packed |= count << (4 * d);
-            }
-            words[i] = packed;
-        }
+    pub fn from_camera_neutral(xyz_to_camera: &[f32], neutral: &[f32]) -> Option<Self> {
+        Self::from_xyz(neutral_xyz(&camera_to_xyz(xyz_to_camera)?, neutral)?)
     }
 
-    fn xt_out(&self, i: usize) -> [f32; 3] {
-        let (mut even, mut odd) = (0u32, 0u32);
-        for row in (i - 2 * self.w..=i + 2 * self.w).step_by(self.w) {
-            for word in &self.words[row - 2..=row + 2] {
-                even += word & 0x0f0f0f0f;
-                odd += (word >> 4) & 0x0f0f0f0f;
+    pub fn from_dual_illuminant_camera_neutral(
+        xyz_to_camera_a: &[f32],
+        xyz_to_camera_d65: &[f32],
+        neutral: &[f32],
+    ) -> Option<(Self, Vec<f32>)> {
+        let mut xyz_to_camera = xyz_to_camera_d65.to_vec();
+        let mut estimate = Self::from_camera_neutral(&xyz_to_camera, neutral)?;
+        if xyz_to_camera_a.len() != xyz_to_camera_d65.len() {
+            return Some((estimate, xyz_to_camera));
+        }
+
+        for _ in 0..20 {
+            let weight = ((1.0 / estimate.temperature - 1.0 / ILLUMINANT_D65_TEMPERATURE)
+                / (1.0 / ILLUMINANT_A_TEMPERATURE - 1.0 / ILLUMINANT_D65_TEMPERATURE))
+                .clamp(0.0, 1.0) as f32;
+            xyz_to_camera = xyz_to_camera_a
+                .iter()
+                .zip(xyz_to_camera_d65)
+                .map(|(a, d65)| weight * a + (1.0 - weight) * d65)
+                .collect();
+            let next = Self::from_camera_neutral(&xyz_to_camera, neutral)?;
+            let converged = (next.temperature - estimate.temperature).abs() < 0.1;
+            estimate = next;
+            if converged {
+                break;
             }
         }
-        let mut votes: [u32; 8] = std::array::from_fn(|d| {
-            ((if d & 1 == 1 { odd } else { even }) >> (8 * (d >> 1))) & 0xff
-        });
-        let mut top = votes.into_iter().max().unwrap_or(0);
-        top -= top >> 3;
-        for d in 0..4 {
-            if votes[d] < votes[d + 4] {
-                votes[d] = 0;
-            } else if votes[d] > votes[d + 4] {
-                votes[d + 4] = 0;
-            }
-        }
-        let mut sum = Vec3::ZERO;
-        let mut count = 0.0f32;
-        for (d, vote) in votes.into_iter().enumerate() {
-            if vote >= top {
-                sum += self.b1[d * self.n + i].xyz();
-                count += 1.0;
-            }
-        }
-        (sum / count.max(1.0)).max(Vec3::ZERO).to_array()
+        Some((estimate, xyz_to_camera))
     }
 }
 
-impl Mosaic<'_> {
-    pub(super) fn demosaic(&self, crop: Rect) -> Vec<[f32; 3]> {
-        let (stages, (output, last)) = match self.pattern {
-            Pattern::Bayer => BAYER,
-            Pattern::XTrans => MARKESTEIJN,
-        };
-        let margin = stages.iter().fold(last, |sum, (_, radius)| {
-            [sum[0] + radius[0], sum[1] + radius[1]]
-        });
-        let width = crop.d.w;
-        let lift = self.lift();
-        let mut out = vec![[0.0f32; 3]; width * crop.d.h];
-        out.par_chunks_mut(TILE * width).enumerate().for_each_init(
-            || {
-                Tile::new(
-                    self.pattern,
-                    (TILE + 2 * margin[0]) * (TILE + 2 * margin[1]),
-                )
-            },
-            |tile, (strip, rows)| {
-                let height = rows.len() / width;
-                let top = (crop.p.y + strip * TILE) as isize - margin[1] as isize;
-                for left in (0..width).step_by(TILE) {
-                    let cols = TILE.min(width - left);
-                    let origin = [(crop.p.x + left) as isize - margin[0] as isize, top];
-                    tile.load(self, origin, cols + 2 * margin[0], height + 2 * margin[1]);
-                    let mut reach = [0; 2];
-                    for (stage, radius) in stages {
-                        reach = [reach[0] + radius[0], reach[1] + radius[1]];
-                        stage(tile, reach);
-                    }
-                    for (y, row) in rows.chunks_exact_mut(width).enumerate() {
-                        let start = (margin[1] + y) * tile.w + margin[0];
-                        for (x, pixel) in row[left..left + cols].iter_mut().enumerate() {
-                            let rgb = output(tile, start + x);
-                            *pixel = std::array::from_fn(|c| rgb[c] - lift[c]);
-                        }
-                    }
-                }
-            },
-        );
-        out
+fn camera_to_xyz(xyz_to_camera: &[f32]) -> Option<Vec<DVec3>> {
+    let rows: Vec<DVec3> = xyz_to_camera
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|row| DVec3::from_array(row.map(f64::from)))
+        .collect();
+    if rows.len() < 3 {
+        return None;
     }
+    let normal = rows.iter().fold(DMat3::ZERO, |normal, r| {
+        normal + DMat3::from_cols(*r * r.x, *r * r.y, *r * r.z)
+    });
+    if normal.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let inverse = normal.inverse();
+    Some(rows.iter().map(|r| inverse * *r).collect())
 }
+
+fn neutral_xyz(camera_to_xyz: &[DVec3], neutral: &[f32]) -> Option<DVec3> {
+    let neutral = neutral.get(..camera_to_xyz.len())?;
+    if neutral.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+        return None;
+    }
+    Some(
+        camera_to_xyz
+            .iter()
+            .zip(neutral)
+            .map(|(column, &n)| *column * n as f64)
+            .sum(),
+    )
+}
+
+pub fn camera_to_working(xyz_to_camera: &[f32], neutral: &[f32]) -> Option<Vec<[f32; 3]>> {
+    let columns = camera_to_xyz(xyz_to_camera)?;
+    let white_lms = BRADFORD * neutral_xyz(&columns, neutral)?;
+    if !white_lms.is_finite() || white_lms.min_element() <= 0.0 {
+        return None;
+    }
+    let working_white_lms = BRADFORD * chromaticity_to_xyz(WORKING.white);
+    let transform = WORKING.to_xyz().inverse()
+        * BRADFORD.inverse()
+        * DMat3::from_diagonal(working_white_lms / white_lms)
+        * BRADFORD;
+    Some(
+        columns
+            .iter()
+            .map(|column| (transform * *column).as_vec3().to_array())
+            .collect(),
+    )
+}
+
+pub fn adaptation_log_gains(current: WhiteBalance, target: WhiteBalance) -> [f32; 3] {
+    (current.lms() / target.lms())
+        .to_array()
+        .map(|gain| gain.ln() as f32)
+}
+
+pub fn rgb_to_lms() -> Mat3 {
+    (BRADFORD * WORKING.to_xyz()).as_mat3()
+}
+
+pub fn from_adjustments(adjustments: &Value, as_shot: WhiteBalance) -> WhiteBalance {
+    adjustments
+        .get("whiteBalance")
+        .and_then(|v| serde_json::from_value::<WhiteBalance>(v.clone()).ok())
+        .unwrap_or(as_shot)
+        .shifted(
+            adjustments["temperature"].as_f64().unwrap_or(0.0),
+            adjustments["tint"].as_f64().unwrap_or(0.0),
+        )
+}
+
+pub fn pick_white_balance(sample: [f64; 3], current: WhiteBalance) -> Option<WhiteBalance> {
+    let rgb_to_lms = rgb_to_lms().as_dmat3();
+    let sample_lms = rgb_to_lms * DVec3::from_array(sample);
+    if sample_lms.min_element() <= 0.0 {
+        return None;
+    }
+    let white_lms = rgb_to_lms * DVec3::ONE;
+    let illuminant_xyz = BRADFORD.inverse() * (current.lms() * sample_lms / white_lms);
+    WhiteBalance::from_xyz(illuminant_xyz).map(WhiteBalance::clamped)
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reflected_coordinates_stay_inside_domain_and_preserve_cfa_phase() {
-        let (lo, len, period) = (10usize, 64usize, 2isize);
-        for coordinate in (lo as isize - 40)..(lo as isize + len as isize + 40) {
-            let mapped = fold(coordinate, lo, len, period);
-            assert!((lo..lo + len).contains(&mapped));
-            assert_eq!(coordinate.rem_euclid(period as isize), (mapped as isize).rem_euclid(period as isize));
+    fn white_balance_shift_with_zero_delta_is_identity() {
+        let original = WhiteBalance {
+            temperature: 5200.0,
+            tint: 12.0,
+        };
+        assert_eq!(original.shifted(0.0, 0.0), original);
+    }
+
+    #[test]
+    fn white_balance_shift_respects_supported_limits() {
+        let warm = WhiteBalance {
+            temperature: MIN_TEMPERATURE,
+            tint: MAX_TINT,
+        }
+        .shifted(100_000.0, 100_000.0);
+        assert_eq!(warm.temperature, MAX_TEMPERATURE);
+        assert_eq!(warm.tint, MAX_TINT);
+
+        let cool = WhiteBalance {
+            temperature: MAX_TEMPERATURE,
+            tint: -MAX_TINT,
+        }
+        .shifted(-100_000.0, -100_000.0);
+        assert_eq!(cool.temperature, MIN_TEMPERATURE);
+        assert_eq!(cool.tint, -MAX_TINT);
+    }
+
+    #[test]
+    fn camera_matrix_requires_at_least_three_independent_channels() {
+        assert!(camera_to_xyz(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).is_none());
+        assert!(camera_to_xyz(&[1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn identity_camera_matrix_is_invertible() {
+        let matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let result = camera_to_xyz(&matrix).expect("identity matrix should be invertible");
+        assert_eq!(result.len(), 3);
+        for (actual, expected) in result.iter().zip([
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+        ]) {
+            assert!((*actual - expected).length() < 1e-10);
         }
     }
 
     #[test]
-    fn reflected_coordinates_handle_domain_edges() {
-        assert_eq!(fold(10, 10, 6, 2), 10);
-        assert_eq!(fold(15, 10, 6, 2), 15);
-        assert!((10..16).contains(&fold(9, 10, 6, 2)));
-        assert!((10..16).contains(&fold(16, 10, 6, 2)));
+    fn camera_to_working_rejects_non_positive_neutral() {
+        let matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(camera_to_working(&matrix, &[0.0, 1.0, 1.0]).is_none());
+        assert!(camera_to_working(&matrix, &[-1.0, 1.0, 1.0]).is_none());
     }
-
-    #[test]
-    fn cardinal_epsilon_is_finite_and_bounded() {
-        for gradient in [-1.0, 0.0, 0.01, 0.1, 1.0, 100.0] {
-            let epsilon = cardinal_eps(gradient);
-            assert!(epsilon.is_finite());
-            assert!((EPS..=CARDINAL_FLAT).contains(&epsilon));
-        }
-    }
-    #[test]
-    fn reflected_coordinates_preserve_bayer_and_xtrans_phase_near_both_edges() {
-        for period in [2isize, 6isize] {
-            let (lo, len) = (12usize, 60usize);
-            for coordinate in (lo as isize - 40)..(lo as isize + len as isize + 40) {
-                let mapped = fold(coordinate, lo, len, period);
-                assert!((lo..lo + len).contains(&mapped));
-                assert_eq!(
-                    coordinate.rem_euclid(period),
-                    (mapped as isize).rem_euclid(period),
-                    "period={period}, coordinate={coordinate}, mapped={mapped}"
-                );
-            }
-        }
-    }
-
 }
