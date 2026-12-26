@@ -83,3 +83,28 @@ mod tests {
         assert!(develop_raw_to_linear_rgb32f(b"not a RAW file", options).is_err());
     }
 }
+/// Attach RapidRAW's reusable editor state to a host Tauri application.
+///
+/// Call this from the host builder's `setup` callback before registering commands
+/// that use the embedded render pipeline. The host must provide a webview window
+/// named `main` when GPU surface presentation is enabled.
+#[cfg(feature = "motionpro-engine")]
+pub fn setup_embedded<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), String> {
+    use tauri::Manager;
+
+    let app_handle = app.handle().clone();
+    if !app.manage(crate::app::state::AppState::new()) {
+        return Err("RapidRAW embedded state was already registered".to_string());
+    }
+    crate::render::gpu::context::register_app_handle(&app_handle);
+    Ok(())
+}
+
+/// Initialize RapidRAW's own WGPU context for an embedded host application.
+#[cfg(feature = "motionpro-engine")]
+pub fn initialize_gpu(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+
+    let state = app_handle.state::<crate::app::state::AppState>();
+    crate::render::gpu::context::get_or_init_gpu_context(&state, app_handle).map(|_| ())
+}
