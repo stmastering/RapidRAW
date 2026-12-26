@@ -3,7 +3,11 @@
 //! The returned pixels are scene-linear RGB in RapidRAW's Rec.2020 working space.
 //! They are deliberately kept as 32-bit floats; callers own display transforms.
 
-use image::Rgb32FImage;
+use image::{DynamicImage, Rgb32FImage};
+use serde_json::Value;
+use std::hash::{Hash, Hasher};
+
+pub use crate::decode::as_shot::AsShot;
 
 /// Controls for a full-quality, non-destructive RAW develop pass.
 #[derive(Clone, Copy, Debug)]
@@ -107,4 +111,65 @@ pub fn initialize_gpu(app_handle: &tauri::AppHandle) -> Result<(), String> {
 
     let state = app_handle.state::<crate::app::state::AppState>();
     crate::render::gpu::context::get_or_init_gpu_context(&state, app_handle).map(|_| ())
+}
+/// Read the camera's as-shot white balance and exposure metadata using RapidRAW's decoder.
+pub fn raw_as_shot(path: &str, file_bytes: &[u8]) -> AsShot {
+    crate::decode::as_shot::as_shot_from_bytes(path, file_bytes)
+}
+
+/// Render a decoded image with RapidRAW's GPU adjustment pipeline.
+///
+/// The result is a display-ready image. The GPU processor, shader suite, adjustment
+/// mapping, and readback path are all RapidRAW's existing implementation.
+pub fn render_preview_with_gpu(
+    app_handle: &tauri::AppHandle,
+    source_image: &DynamicImage,
+    path: &str,
+    adjustments: &Value,
+    is_raw: bool,
+    as_shot: AsShot,
+) -> Result<DynamicImage, String> {
+    use tauri::Manager;
+
+    let state = app_handle.state::<crate::app::state::AppState>();
+    let context = crate::render::gpu::context::get_or_init_gpu_context(&state, app_handle)?;
+    let render_options =
+        crate::render::options::resolve_render_options_from_handle(app_handle, is_raw);
+    let all_adjustments = crate::render::uniforms::get_all_adjustments_from_json(
+        adjustments,
+        is_raw,
+        as_shot,
+        render_options,
+    );
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_image.as_bytes().hash(&mut hasher);
+    path.hash(&mut hasher);
+    let source = crate::render::source::RenderSource::new(
+        source_image,
+        hasher.finish(),
+        adjustments,
+        crate::render::source::SourceTransform::from_adjustments(path, adjustments),
+    );
+    let request = crate::render::gpu::processor::RenderRequest {
+        adjustments: all_adjustments,
+        mask_bitmaps: &[],
+        mask_cache_key: None,
+        lut: None,
+        roi: None,
+        hsl_probe: false,
+        motion_blur: crate::effects::motion_blur::MotionBlurs {
+            blurs: Vec::new(),
+            depth: None,
+        },
+    };
+
+    crate::render::gpu::output::process_and_get_dynamic_image_with_precision(
+        &context,
+        &state,
+        &source,
+        request,
+        "motionpro-embedded-preview",
+        crate::render::gpu::processor::RenderOutputPrecision::EightBit,
+    )
 }
